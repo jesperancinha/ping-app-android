@@ -1,0 +1,151 @@
+name: Update compileSdk
+
+on:
+  schedule:
+    - cron: '0 4 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-compile-sdk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'adopt'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Read current compileSdk
+        id: current
+        run: |
+          current_sdk=$(sed -nE 's/^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*([0-9]+).*$/\1/p' app/build.gradle.kts | head -n 1)
+          if [[ -z "$current_sdk" ]]; then
+            echo "Could not determine compileSdk from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          echo "value=$current_sdk" >> "$GITHUB_OUTPUT"
+
+      - name: Accept Android SDK licenses and install current platform
+        run: |
+          set +e
+          yes | sdkmanager --licenses
+          license_status=${PIPESTATUS[1]}
+          set -e
+          if [[ "$license_status" -ne 0 ]]; then
+            exit "$license_status"
+          fi
+          sdkmanager --install "platforms;android-${{ steps.current.outputs.value }}"
+
+      - name: Prepare Gradle
+        run: |
+          touch local.properties
+          chmod +x gradlew
+          make dependencies
+
+      - name: Detect dependency compileSdk requirement
+        id: required
+        run: |
+          set +e
+          ./gradlew :app:checkDebugAarMetadata --no-daemon --console=plain > "$RUNNER_TEMP/aar-metadata.log" 2>&1
+          gradle_status=$?
+          set -e
+          cat "$RUNNER_TEMP/aar-metadata.log"
+          python3 - "$gradle_status" "${{ steps.current.outputs.value }}" "$RUNNER_TEMP/aar-metadata.log" >> "$GITHUB_OUTPUT" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          gradle_status = int(sys.argv[1])
+          current_sdk = int(sys.argv[2])
+          log = pathlib.Path(sys.argv[3]).read_text()
+          requirements = [
+              int(value)
+              for value in re.findall(r"compile against version\s+(\d+)\s+or later", log)
+          ]
+
+          if gradle_status == 0:
+              required_sdk = current_sdk
+          elif not requirements:
+              raise SystemExit(
+                  "AAR metadata validation failed without reporting a minimum compileSdk."
+              )
+          else:
+              required_sdk = max(requirements)
+              if required_sdk <= current_sdk:
+                  raise SystemExit(
+                      f"Validation failed, but the reported API {required_sdk} is not higher "
+                      f"than current compileSdk {current_sdk}."
+                  )
+
+          print(f"value={required_sdk}")
+          PY
+
+      - name: Update compileSdk when required
+        id: update
+        env:
+          CURRENT_SDK: ${{ steps.current.outputs.value }}
+          REQUIRED_SDK: ${{ steps.required.outputs.value }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          build_file = pathlib.Path("app/build.gradle.kts")
+          content = build_file.read_text()
+          current_sdk = int(os.environ["CURRENT_SDK"])
+          required_sdk = int(os.environ["REQUIRED_SDK"])
+
+          if required_sdk <= current_sdk:
+              print("changed=false")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write("changed=false\n")
+              raise SystemExit(0)
+
+          updated, replacements = re.subn(
+              r"(?m)^([ \t]*compileSdk[ \t]*=[ \t]*)\d+([ \t]*)$",
+              rf"\g<1>{required_sdk}\g<2>",
+              content,
+          )
+          if replacements != 1:
+              raise SystemExit(
+                  f"Expected one compileSdk assignment, found {replacements}."
+              )
+
+          build_file.write_text(updated)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("changed=true\n")
+          print(f"Updated compileSdk from {current_sdk} to {required_sdk}.")
+          PY
+
+      - name: Install required Android platform
+        if: steps.update.outputs.changed == 'true'
+        run: sdkmanager --install "platforms;android-${{ steps.required.outputs.value }}"
+
+      - name: Validate compileSdk update
+        if: steps.update.outputs.changed == 'true'
+        run: make lint
+
+      - name: Create pull request
+        if: steps.update.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: Update compileSdk to API ${{ steps.required.outputs.value }}
+          branch: update-compile-sdk
+          title: 'Update compileSdk to API ${{ steps.required.outputs.value }}'
+          body: |
+            This pull request raises `compileSdk` to the minimum API required by the resolved Android dependencies.
+            The workflow validated the change with `make lint`.
+          labels: dependencies
