@@ -33,7 +33,7 @@ coverage:
 	./gradlew -i
 dependencies:
 	if [[ ! -f gradle/wrapper/gradle-wrapper.jar ]]; then gradle wrapper; fi;
-	./gradlew androidDependencies
+	./gradlew :app:dependencies
 lint:
 	./gradlew lint test
 local-pipeline: dependencies lint b
