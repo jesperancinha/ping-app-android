@@ -2,7 +2,10 @@ name: ping-app-android
 
 on:
   push:
-    branches: [ master ]
+    branches: [ '**' ]
+  pull_request:
+    branches: [ '**' ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -34,6 +37,7 @@ jobs:
       run: make lint
 
     - name: Send Reports
+      if: github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]'
       run: gradle -i
       env:
          COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
