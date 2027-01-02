@@ -8,7 +8,7 @@ plugins {
 }
 android {
     namespace = "nl.joaofilipesabinoesperancinha.pingoline"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "nl.joaofilipesabinoesperancinha.pingoline"
